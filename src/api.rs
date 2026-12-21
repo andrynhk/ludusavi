@@ -125,6 +125,7 @@ impl Ludusavi {
             wine_prefix,
             include_disabled,
             skip_downgrade,
+            self_contained,
         }: parameters::BackUp,
     ) -> Result<ApiOutput, Error> {
         let mut reporter = report::Reporter::json();
@@ -203,15 +204,26 @@ impl Ludusavi {
             let game = &self.manifest.0[name];
 
             let wine_ctx = prefix_candidates.for_game(name, &self.config);
-            let previous = self.layout.latest_backup(
-                name,
-                ScanKind::Backup,
-                &self.config.redirects,
-                self.config.restore.reverse_redirects,
-                &self.config.restore.toggled_paths,
-                self.config.backup.only_constructive,
-                wine_ctx.as_ref(),
-            );
+            let previous = if self_contained {
+                self.layout.latest_record(
+                    name,
+                    &self.config.redirects,
+                    self.config.restore.reverse_redirects,
+                    &self.config.restore.toggled_paths,
+                    self.config.backup.only_constructive,
+                    wine_ctx.as_ref(),
+                )
+            } else {
+                self.layout.latest_backup(
+                    name,
+                    ScanKind::Backup,
+                    &self.config.redirects,
+                    self.config.restore.reverse_redirects,
+                    &self.config.restore.toggled_paths,
+                    self.config.backup.only_constructive,
+                    wine_ctx.as_ref(),
+                )
+            };
 
             if self
                 .config
@@ -252,13 +264,15 @@ impl Ludusavi {
                 None
             } else {
                 let retention = self.config.backup_retention_for_game(name);
-                self.layout.game_layout(name).back_up(
-                    &scan_info,
-                    &chrono::Utc::now(),
-                    &self.config.backup.format,
-                    retention,
-                    self.config.backup.only_constructive,
-                )
+                let mut layout = self.layout.game_layout(name);
+                let now = chrono::Utc::now();
+                let format = &self.config.backup.format;
+                let only_constructive = self.config.backup.only_constructive;
+                if self_contained {
+                    layout.create_record(&scan_info, &now, format, only_constructive)
+                } else {
+                    layout.back_up(&scan_info, &now, format, retention, only_constructive)
+                }
             };
             log::trace!("step {i} completed");
             if !scan_info.can_report_game() {
@@ -535,7 +549,10 @@ impl Ludusavi {
         };
 
         let mut layout = self.layout.game_layout(&game);
-        layout.check_editable(&backup)?;
+        if layout.edit_record(&backup, locked, comment.as_deref())? {
+            self.refresh();
+            return Ok(());
+        }
         layout.validate_id(&backup)?;
 
         if let Some(locked) = locked {
@@ -584,6 +601,10 @@ pub mod parameters {
         /// and you don't want to accidentally back up that old save again.
         /// (If the save file gets updated during play, it will be considered newer.)
         pub skip_downgrade: bool,
+        /// Store each new backup in its own folder that can be copied to other computers.
+        /// These are always full backups, are never deleted automatically,
+        /// and are only restored when requested by ID.
+        pub self_contained: bool,
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq)]

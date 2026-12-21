@@ -6,24 +6,25 @@
 //! <game>/
 //!   mapping.yaml       legacy history, which never mentions records
 //!   gen-<...>/
-//!     record.yaml      format version, ID, game, and a fingerprint of mapping.yaml
+//!     record.yaml      format version, ID, game, lock, comment, and a fingerprint of mapping.yaml
 //!     mapping.yaml     the usual schema, with exactly one full backup
 //!     drive-<...>/...  or a ZIP file, as named by the mapping
 //! ```
 //!
-//! Records are immutable and only used when requested by ID.
-//! Ludusavi can read them, but does not create them yet.
+//! A record can be copied between computers without updating any shared file.
+//! Except for its lock and comment, it never changes after being published.
+//! Records are only restored when requested by ID.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sha1::Digest;
 
-use super::{Backup, GameLayout, IndividualMapping, IndividualMappingFile, MappingState, SOLO};
+use super::{Backup, FullBackup, GameLayout, IndividualMapping, IndividualMappingFile, MappingState, SOLO};
 use crate::{
     path::StrictPath,
     prelude::{AnyError, Error},
-    resource::config::BackupFormat,
-    scan::{BackupId, registry},
+    resource::config::{BackupFormat, BackupFormats, Retention},
+    scan::{BackupError, BackupId, BackupInfo, ScanInfo, prepare_backup_target, registry},
 };
 
 /// This must not start with `backup-` or `drive-`,
@@ -31,6 +32,7 @@ use crate::{
 const PREFIX: &str = "gen-";
 const FORMAT_VERSION: u32 = 1;
 const MANIFEST: &str = "record.yaml";
+const ARCHIVE: &str = "backup.zip";
 
 /// Read on its own first, since other versions may have different fields.
 #[derive(serde::Deserialize)]
@@ -39,20 +41,38 @@ struct RecordVersion {
     format_version: u32,
 }
 
-/// All fields are required, so that a truncated file is rejected.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RecordManifest {
+    format_version: u32,
     id: String,
     game: String,
+    /// This and the comment can be edited later, so they are stored here instead of in the mapping.
+    /// That way, the rest of the record never changes, and copies with different edits still match.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comment: Option<String>,
     /// Fingerprint of the record's `mapping.yaml`.
     /// Truncated YAML can still be valid YAML, so parsing it does not prove that it's complete.
+    /// This is required and comes last, so that a truncated manifest is rejected.
     mapping: RecordFingerprint,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
+/// Unlike [`IndividualMappingFile`], this doesn't have default values.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct RecordFingerprint {
-    hash: String,
     size: u64,
+    hash: String,
+}
+
+impl RecordFingerprint {
+    fn new(content: &str) -> Self {
+        Self {
+            size: content.len() as u64,
+            hash: crate::prelude::sha1(content.to_string()),
+        }
+    }
 }
 
 impl RecordManifest {
@@ -68,6 +88,25 @@ impl RecordManifest {
             return Err(format!("{MANIFEST}: unsupported format version {format_version}").into());
         }
         Ok(serde_yaml::from_str(&content).map_err(|e| format!("{MANIFEST}: {e}"))?)
+    }
+
+    fn save(&self, folder: &StrictPath) -> Result<(), AnyError> {
+        write_staged(&folder.joined(MANIFEST), &serde_yaml::to_string(self)?)
+    }
+
+    /// Whether these are the same backup, regardless of any later edits.
+    fn is_same_backup(&self, other: &Self) -> bool {
+        self.id == other.id && self.game == other.game && self.mapping == other.mapping
+    }
+
+    /// Combine edits from another copy without losing either side.
+    fn merge_edits(&mut self, other: &Self) {
+        self.locked |= other.locked;
+        match (&mut self.comment, &other.comment) {
+            (Some(ours), Some(theirs)) if ours != theirs => *ours += &format!(" / {theirs}"),
+            (None, Some(theirs)) => self.comment = Some(theirs.clone()),
+            _ => {}
+        }
     }
 }
 
@@ -89,13 +128,24 @@ fn check_no_symlinks(folder: &StrictPath, path: &str) -> Result<(), AnyError> {
     Ok(())
 }
 
-fn check_fingerprint(what: &str, expected: (&str, u64), actual: (&str, u64)) -> Result<(), AnyError> {
-    if expected.1 != actual.1 {
-        return Err(format!("{what}: expected {} bytes, but found {}", expected.1, actual.1).into());
+fn check_fingerprint(
+    what: &str,
+    expected: &IndividualMappingFile,
+    actual: &IndividualMappingFile,
+) -> Result<(), AnyError> {
+    if expected.size != actual.size {
+        return Err(format!("{what}: expected {} bytes, but found {}", expected.size, actual.size).into());
     }
-    if expected.0 != actual.0 {
+    if expected.hash != actual.hash {
         return Err(format!("{what}: checksum mismatch").into());
     }
+    Ok(())
+}
+
+fn write_staged(file: &StrictPath, content: &str) -> Result<(), AnyError> {
+    let staged = file.stage()?;
+    staged.path().write_with_content(content)?;
+    staged.commit()?;
     Ok(())
 }
 
@@ -120,6 +170,13 @@ fn find_all(game_folder: &StrictPath) -> Vec<(String, Result<RecordManifest, Any
             (name, manifest)
         })
         .collect()
+}
+
+/// A game folder can have records without any legacy history.
+pub(super) fn find_game_name(game_folder: &StrictPath) -> Option<String> {
+    find_all(game_folder)
+        .into_iter()
+        .find_map(|(_, manifest)| manifest.ok().map(|x| x.game))
 }
 
 /// Find the folders for a specific record ID.
@@ -181,16 +238,166 @@ impl GameLayout {
         records
     }
 
-    /// Fails if the ID belongs to a record, since those are immutable.
-    pub fn check_editable(&self, id: &BackupId) -> Result<(), Error> {
-        let record = match &self.mapping_state {
-            MappingState::Record { id } => Some(id.as_str()),
-            _ => self.record_id(id).filter(|id| !find(&self.path, id).is_empty()),
+    /// Whether there are any records and all of them can be restored.
+    pub(super) fn has_only_intact_records(&self) -> bool {
+        let records = find_all(&self.path);
+        !records.is_empty()
+            && records
+                .into_iter()
+                .all(|(_, manifest)| manifest.is_ok_and(|x| self.load_record(&x.id, true).is_ok()))
+    }
+
+    /// Edit a record's lock and/or comment.
+    /// Returns false if the ID doesn't belong to a record.
+    pub fn edit_record(&self, id: &BackupId, locked: Option<bool>, comment: Option<&str>) -> Result<bool, Error> {
+        let Some(id) = self.record_id(id) else {
+            return Ok(false);
         };
-        match record {
-            Some(id) => Err(Error::BackupRecordIsReadOnly { id: id.to_string() }),
-            None => Ok(()),
+        let copies = find(&self.path, id);
+        if copies.is_empty() {
+            return Ok(false);
         }
+
+        // Don't edit anything if it's unclear which backup this is.
+        self.load_record(id, false)?;
+
+        // Update every copy, so that they agree.
+        for (folder, manifest) in copies {
+            let failed = |e: AnyError| Error::UnableToSaveBackupMapping {
+                path: folder.joined(MANIFEST),
+                why: e.to_string(),
+            };
+            let mut manifest = manifest.map_err(failed)?;
+            let original = manifest.clone();
+            if let Some(locked) = locked {
+                manifest.locked = locked;
+            }
+            if let Some(comment) = comment {
+                manifest.comment = (!comment.is_empty()).then(|| comment.to_string());
+            }
+            if manifest != original {
+                manifest.save(&folder).map_err(failed)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Make a new backup as a record instead of adding to the legacy history.
+    /// The scan should be relative to [`super::BackupLayout::latest_record`].
+    /// This never changes or removes any other backup.
+    pub fn create_record(
+        &self,
+        scan: &ScanInfo,
+        now: &chrono::DateTime<chrono::Utc>,
+        format: &BackupFormats,
+        only_constructive: bool,
+    ) -> Option<BackupInfo> {
+        if !scan.can_report_game()
+            || scan.all_ignored()
+            || !scan.found_anything_processable()
+            || (only_constructive && !scan.found_constructive())
+        {
+            log::info!("[{}] no need for new backup record", scan.game_name);
+            return None;
+        }
+
+        self.try_create_record(scan, now, format).unwrap_or_else(|e| {
+            log::error!("[{}] failed to create backup record: {e}", scan.game_name);
+            Some(BackupInfo {
+                discarded: true,
+                ..BackupInfo::total_failure(scan, BackupError::Raw(e.to_string()))
+            })
+        })
+    }
+
+    fn try_create_record(
+        &self,
+        scan: &ScanInfo,
+        now: &chrono::DateTime<chrono::Utc>,
+        format: &BackupFormats,
+    ) -> Result<Option<BackupInfo>, AnyError> {
+        if self.is_record() {
+            return Err("cannot nest backup records".into());
+        }
+        prepare_backup_target(&self.path)
+            .map_err(|_| format!("unable to prepare backup target: {}", self.path.render()))?;
+
+        // Work in a folder that isn't recognized as a record, and rename it once it's complete.
+        // Until then, it's deleted automatically if anything goes wrong.
+        let parent = self.path.as_std_path_buf()?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(StrictPath::TEMP_FILE_PREFIX).rand_bytes(16);
+        #[cfg(unix)]
+        {
+            // The default is private to the current user, unlike other backups. The umask still applies.
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o777));
+        }
+        let staging = builder.tempdir_in(&parent)?;
+        let random = staging
+            .path()
+            .file_name()
+            .and_then(|x| x.to_str())
+            .and_then(|x| x.strip_prefix(StrictPath::TEMP_FILE_PREFIX))
+            .ok_or("unable to generate ID")?
+            .to_lowercase();
+
+        // The timestamp is only for readability.
+        // The random part keeps backups from different computers separate.
+        let id = format!("{PREFIX}{}-{random}", Self::generate_file_friendly_timestamp(now));
+
+        let mut layout = Self {
+            path: StrictPath::from(staging.path()),
+            mapping: IndividualMapping::new(self.mapping.name.clone()),
+            mapping_state: MappingState::Ok,
+        };
+        let full = FullBackup {
+            name: match format.chosen {
+                BackupFormat::Simple => SOLO.to_string(),
+                BackupFormat::Zip => ARCHIVE.to_string(),
+            },
+            ..layout.plan_full_backup(scan, now, format, Retention::default())
+        };
+        let backup = Backup::Full(full.clone());
+        if !backup.needed() {
+            return Ok(None);
+        }
+
+        let (info, _) = layout.execute_backup(&backup, scan, format);
+        if !info.successful() {
+            return Ok(Some(BackupInfo {
+                discarded: true,
+                ..info
+            }));
+        }
+        layout.mapping.backups.push_back(full);
+
+        // A file can change between the scan and the copy, so describe what was really stored.
+        let (files, registry) = layout.digest_record_content()?;
+        layout.mapping.backups[0].files = files;
+        layout.mapping.backups[0].registry.hash = registry;
+
+        let mapping = layout.mapping.serialize();
+        write_staged(&Self::mapping_file(&layout.path), &mapping)?;
+        let manifest = RecordManifest {
+            format_version: FORMAT_VERSION,
+            id: id.clone(),
+            game: self.mapping.name.clone(),
+            locked: false,
+            comment: None,
+            mapping: RecordFingerprint::new(&mapping),
+        };
+        manifest.save(&layout.path)?;
+        Self::load_record_from(&layout.path, manifest, &self.mapping.name)?;
+
+        let target = parent.join(&id);
+        if target.symlink_metadata().is_ok() {
+            return Err(format!("already exists: {}", target.display()).into());
+        }
+        std::fs::rename(staging.path(), &target)?;
+        let _ = staging.keep();
+        log::info!("[{}] created backup record: {id}", self.mapping.name);
+        Ok(Some(info))
     }
 
     /// The legacy history has priority in case it somehow used such a name already.
@@ -214,7 +421,7 @@ impl GameLayout {
         for (folder, manifest) in find(&self.path, id) {
             let manifest = manifest.map_err(|e| invalid(&folder, e))?;
             if let Some((other, first)) = candidates.first()
-                && *first != manifest
+                && !first.is_same_backup(&manifest)
             {
                 let why = format!("same ID as {}, but different contents", other.render());
                 return Err(invalid(&folder, why.into()));
@@ -223,8 +430,16 @@ impl GameLayout {
         }
 
         // Any others are copies of the same record, so one intact copy is enough.
+        let mut edits = None::<RecordManifest>;
+        for (_, manifest) in &candidates {
+            match &mut edits {
+                None => edits = Some(manifest.clone()),
+                Some(edits) => edits.merge_edits(manifest),
+            }
+        }
         let mut error = None;
-        for (folder, manifest) in candidates {
+        for (folder, _) in candidates {
+            let Some(manifest) = edits.clone() else { break };
             let loaded = Self::load_record_from(&folder, manifest, &self.mapping.name).and_then(|layout| {
                 if check_content {
                     layout.check_record_content()?;
@@ -253,12 +468,14 @@ impl GameLayout {
         let content = Self::mapping_file(folder)
             .try_read()
             .map_err(|e| format!("mapping.yaml: {e}"))?;
-        check_fingerprint(
-            "mapping.yaml",
-            (&manifest.mapping.hash, manifest.mapping.size),
-            (&crate::prelude::sha1(content.clone()), content.len() as u64),
-        )?;
-        let mapping = IndividualMapping::load_from_string(&content).map_err(|e| format!("mapping.yaml: {e}"))?;
+        if manifest.mapping != RecordFingerprint::new(&content) {
+            return Err("mapping.yaml: incomplete or modified".into());
+        }
+        let mut mapping = IndividualMapping::load_from_string(&content).map_err(|e| format!("mapping.yaml: {e}"))?;
+        for full in &mut mapping.backups {
+            full.locked = manifest.locked;
+            full.comment = manifest.comment.clone();
+        }
 
         let layout = Self {
             path: folder.clone(),
@@ -313,6 +530,20 @@ impl GameLayout {
     /// Check the size and hash of everything stored in the record.
     pub(super) fn check_record_content(&self) -> Result<(), AnyError> {
         let full = self.mapping.backups.front().ok_or("Backup is missing")?;
+        let (files, registry) = self.digest_record_content()?;
+        for (file, expected) in &full.files {
+            let actual = files.get(file).ok_or("Backup is missing")?;
+            check_fingerprint(file, expected, actual)?;
+        }
+        if registry != full.registry.hash {
+            return Err("registry backup: checksum mismatch".into());
+        }
+        Ok(())
+    }
+
+    /// Get the actual size and hash of everything that the record's mapping lists.
+    fn digest_record_content(&self) -> Result<(BTreeMap<String, IndividualMappingFile>, Option<String>), AnyError> {
+        let full = self.mapping.backups.front().ok_or("Backup is missing")?;
         let folder = self.path.joined(&full.name);
         check_no_symlinks(&self.path, &full.name)?;
         let mut archive = match full.format() {
@@ -324,71 +555,73 @@ impl GameLayout {
             }
         };
 
-        for (file, IndividualMappingFile { hash, size }) in &full.files {
+        let mut files = BTreeMap::new();
+        for file in full.files.keys() {
             let original = StrictPath::new(file);
-            let mut digest = sha1::Sha1::new();
             let stored = match &mut archive {
                 None => {
-                    let file = self.mapping.game_file_immutable(&self.path, &original, &full.name);
-                    check_no_symlinks(&self.path, file.raw())?;
-                    Self::digest_file(&file, &mut digest)
+                    let stored = self.mapping.game_file_immutable(&self.path, &original, &full.name);
+                    check_no_symlinks(&self.path, stored.raw())?;
+                    Self::digest_file(&stored)
                 }
-                Some(archive) => Self::digest_zip_member(
-                    archive,
-                    &self.mapping.game_file_for_zip_immutable(&original),
-                    &mut digest,
-                ),
+                Some(archive) => Self::digest_zip_member(archive, &self.mapping.game_file_for_zip_immutable(&original)),
             }
             .map_err(|e| format!("{file}: {e}"))?;
-            check_fingerprint(file, (hash, *size), (&format!("{:x}", digest.finalize()), stored))?;
+            files.insert(file.clone(), stored);
         }
 
-        if let Some(expected) = &full.registry.hash {
-            // Use the same precedence as when restoring. The mapping doesn't track the size.
-            for format in registry::Format::ALL {
-                let name = format.filename();
-                let mut digest = sha1::Sha1::new();
-                let stored = match &mut archive {
-                    None => {
-                        let file = folder.joined(name);
-                        if !file.exists() {
-                            continue;
-                        }
-                        check_no_symlinks(&folder, name)?;
-                        Self::digest_file(&file, &mut digest)
+        if full.registry.hash.is_none() {
+            return Ok((files, None));
+        }
+        // Use the same precedence as when restoring.
+        for format in registry::Format::ALL {
+            let name = format.filename();
+            let stored = match &mut archive {
+                None => {
+                    let file = folder.joined(name);
+                    if !file.exists() {
+                        continue;
                     }
-                    Some(archive) => {
-                        if archive.index_for_name(name).is_none() {
-                            continue;
-                        }
-                        Self::digest_zip_member(archive, name, &mut digest)
-                    }
+                    check_no_symlinks(&folder, name)?;
+                    Self::digest_file(&file)
                 }
-                .map_err(|e| format!("{name}: {e}"))?;
-                return check_fingerprint(name, (expected, stored), (&format!("{:x}", digest.finalize()), stored));
+                Some(archive) => {
+                    if archive.index_for_name(name).is_none() {
+                        continue;
+                    }
+                    Self::digest_zip_member(archive, name)
+                }
             }
-            return Err("registry backup is missing".into());
+            .map_err(|e| format!("{name}: {e}"))?;
+            return Ok((files, Some(stored.hash)));
         }
-
-        Ok(())
+        Err("registry backup is missing".into())
     }
 
-    fn digest_file(file: &StrictPath, digest: &mut sha1::Sha1) -> Result<u64, AnyError> {
+    fn digest_file(file: &StrictPath) -> Result<IndividualMappingFile, AnyError> {
         if !file.is_file() {
             return Err("not found or not a regular file".into());
         }
-        Ok(std::io::copy(&mut file.open()?, digest)?)
+        let mut digest = sha1::Sha1::new();
+        let size = std::io::copy(&mut file.open()?, &mut digest)?;
+        Ok(IndividualMappingFile {
+            hash: format!("{:x}", digest.finalize()),
+            size,
+        })
     }
 
     fn digest_zip_member(
         archive: &mut zip::ZipArchive<std::fs::File>,
         name: &str,
-        digest: &mut sha1::Sha1,
-    ) -> Result<u64, AnyError> {
+    ) -> Result<IndividualMappingFile, AnyError> {
         let member = archive.by_name(name)?;
         let size = member.size();
-        Self::read_zip_member(member, digest)?;
-        Ok(size)
+        let mut digest = sha1::Sha1::new();
+        Self::read_zip_member(member, &mut digest)?;
+        Ok(IndividualMappingFile {
+            hash: format!("{:x}", digest.finalize()),
+            size,
+        })
     }
 }
 
@@ -422,6 +655,13 @@ mod tests {
 
     fn when(day: u32) -> chrono::DateTime<chrono::Utc> {
         chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 1, day, 0, 0, 0).unwrap()
+    }
+
+    fn formats(chosen: BackupFormat) -> BackupFormats {
+        BackupFormats {
+            chosen,
+            ..Default::default()
+        }
     }
 
     fn write(file: &StrictPath, content: &str) {
@@ -472,7 +712,22 @@ mod tests {
         /// Add to the legacy history.
         fn back_up(&self, content: &str, day: u32, chosen: BackupFormat, retention: Retention) {
             write(&self.save, content);
-            let scan = ScanInfo {
+            let info = self
+                .layout()
+                .back_up(&self.scan(), &when(day), &formats(chosen), retention, false)
+                .unwrap();
+            assert!(info.successful(), "{info:?}");
+        }
+
+        /// Make a new record at a fixed time.
+        fn create(&self, content: &str, chosen: BackupFormat) -> Option<BackupInfo> {
+            write(&self.save, content);
+            self.layout()
+                .create_record(&self.scan(), &when(3), &formats(chosen), false)
+        }
+
+        fn scan(&self) -> ScanInfo {
+            ScanInfo {
                 game_name: s(GAME),
                 found_files: HashMap::from([(
                     self.save.clone(),
@@ -484,16 +739,7 @@ mod tests {
                     },
                 )]),
                 ..Default::default()
-            };
-            let formats = BackupFormats {
-                chosen,
-                ..Default::default()
-            };
-            let info = self
-                .layout()
-                .back_up(&scan, &when(day), &formats, retention, false)
-                .unwrap();
-            assert!(info.successful(), "{info:?}");
+            }
         }
 
         /// Write a valid record containing the save file.
@@ -961,24 +1207,17 @@ mod tests {
     }
 
     #[test]
-    fn records_are_read_only() {
+    fn a_selected_record_cannot_be_changed_like_legacy_history() {
         let fx = Fixture::new();
-        fx.back_up("legacy", 2, BackupFormat::Simple, Retention::new(2, 0));
         fx.record("gen-a", "record", BackupFormat::Simple);
         let before = snapshot(&fx.folder);
         let refused = Err(Error::BackupRecordIsReadOnly { id: s("gen-a") });
 
-        let mut legacy = fx.layout();
         let mut record = fx.layout().select(&id("gen-a")).unwrap();
-        for layout in [&mut legacy, &mut record] {
-            assert_eq!(refused, layout.check_editable(&id("gen-a")));
-            assert_eq!(
-                refused,
-                layout.save_backup_edit(&id("gen-a"), Some(true), Some("comment"))
-            );
-        }
-        assert_eq!(Ok(()), legacy.check_editable(&BackupId::Latest));
-
+        assert_eq!(
+            refused,
+            record.save_backup_edit(&id("gen-a"), Some(true), Some("comment"))
+        );
         record.set_backup_locked(&id("gen-a"), true);
         record.set_backup_comment(&BackupId::Latest, "comment");
         assert!(!record.mapping.backups[0].locked);
@@ -991,6 +1230,203 @@ mod tests {
         ));
 
         assert_eq!(before, snapshot(&fx.folder));
+    }
+
+    #[test]
+    fn can_edit_lock_and_comment_without_changing_the_backup() {
+        for format in FORMATS {
+            let fx = Fixture::new();
+            fx.back_up("legacy", 2, format, Retention::new(2, 0));
+            let folder = fx.record("gen-a", "record", format);
+            let mut before = snapshot(&fx.folder);
+            let edited = || {
+                let record = fx.layout().list_records().remove(0);
+                (record.locked(), record.comment().cloned())
+            };
+
+            // This also goes through the method used by the GUI.
+            let comment = "multi\nline: # comment";
+            fx.layout()
+                .save_backup_edit(&id("gen-a"), Some(true), Some(comment))
+                .unwrap();
+            assert_eq!((true, Some(s(comment))), edited());
+            assert_eq!(Ok(true), fx.layout().edit_record(&id("gen-a"), None, Some("")));
+            assert_eq!((true, None), edited());
+            fx.assert_restores(&id("gen-a"), "record");
+
+            for other in [BackupId::Latest, id("gen-b"), id("backup-1")] {
+                assert_eq!(Ok(false), fx.layout().edit_record(&other, Some(true), None));
+            }
+
+            // Only the manifest changed.
+            let mut after = snapshot(&fx.folder);
+            let manifest = folder.joined(MANIFEST).as_std_path_buf().unwrap();
+            assert_ne!(before.remove(&manifest), after.remove(&manifest));
+            assert_eq!(before, after);
+        }
+    }
+
+    #[test]
+    fn copies_with_different_edits_are_merged() {
+        let fx = Fixture::new();
+        let original = fx.record("gen-a", "content", BackupFormat::Simple);
+        let copy = fx.folder.joined("gen-a copy");
+        let files = [(fx.save.render(), "content")];
+        fx.record_in(&copy, "gen-a", &files, fx.drives(), BackupFormat::Simple);
+        let edit = |folder: &StrictPath, locked, comment: Option<&str>| {
+            let mut manifest = RecordManifest::load(folder).unwrap();
+            manifest.locked = locked;
+            manifest.comment = comment.map(s);
+            manifest.save(folder).unwrap();
+        };
+        let edits = || {
+            let records = fx.layout().list_records();
+            assert_eq!(1, records.len());
+            (records[0].locked(), records[0].comment().cloned())
+        };
+
+        edit(&original, false, Some("ours"));
+        edit(&copy, true, Some("theirs"));
+        assert_eq!((true, Some(s("ours / theirs"))), edits());
+        fx.assert_restores(&id("gen-a"), "content");
+
+        edit(&original, false, None);
+        assert_eq!((true, Some(s("theirs"))), edits());
+
+        // An edit applies to every copy.
+        fx.layout()
+            .edit_record(&id("gen-a"), Some(false), Some("resolved"))
+            .unwrap();
+        assert_eq!((false, Some(s("resolved"))), edits());
+        assert_eq!(
+            RecordManifest::load(&original).unwrap(),
+            RecordManifest::load(&copy).unwrap()
+        );
+    }
+
+    #[test]
+    fn creates_independent_records_at_the_same_time() {
+        for format in FORMATS {
+            let fx = Fixture::new();
+            fx.back_up("legacy", 2, format, Retention::new(1, 0));
+            let before = snapshot(&fx.folder);
+
+            let ids = ["level 15", "level 12"].map(|content| {
+                let known = fx.layout().list_records();
+                assert!(fx.create(content, format).unwrap().successful());
+                let records = fx.layout().list_records();
+                let new = records.into_iter().find(|x| !known.contains(x)).unwrap();
+                assert_eq!(&when(3), new.when());
+                new.id()
+            });
+            assert_ne!(ids[0], ids[1]);
+            fx.assert_restores(&ids[0], "level 15");
+            fx.assert_restores(&ids[1], "level 12");
+            fx.assert_restores(&BackupId::Latest, "legacy");
+
+            // Nothing else changed, and there are no leftovers.
+            let mut after = snapshot(&fx.folder);
+            after.retain(|path, _| !path.to_string_lossy().contains(PREFIX));
+            assert_eq!(before, after);
+        }
+    }
+
+    #[test]
+    fn a_created_record_can_be_copied_to_another_computer() {
+        for format in FORMATS {
+            let (desktop, laptop) = (Fixture::new(), Fixture::new());
+            desktop.create("desktop", format).unwrap();
+            laptop.back_up("laptop", 2, format, Retention::new(1, 0));
+            let mapping = laptop.folder.joined("mapping.yaml").read();
+
+            let record = desktop.layout().list_records().remove(0);
+            for (path, content) in snapshot(&desktop.folder.joined(record.name())) {
+                let relative = path.strip_prefix(desktop.folder.as_std_path_buf().unwrap()).unwrap();
+                let target = laptop.folder.as_std_path_buf().unwrap().join(relative);
+                match content {
+                    None => std::fs::create_dir_all(target).unwrap(),
+                    Some(content) => std::fs::write(target, content).unwrap(),
+                }
+            }
+
+            let redirect = RedirectConfig {
+                kind: RedirectKind::Restore,
+                source: desktop.root.clone(),
+                target: laptop.root.clone(),
+            };
+            laptop.restore(&record.id(), &[redirect]);
+            assert_eq!(Some(s("desktop")), laptop.save.read());
+            assert_eq!(mapping, laptop.folder.joined("mapping.yaml").read());
+        }
+    }
+
+    #[test]
+    fn records_describe_what_was_stored_rather_than_what_was_scanned() {
+        for format in FORMATS {
+            let fx = Fixture::new();
+            write(&fx.save, "scanned");
+            let scan = fx.scan();
+            write(&fx.save, "changed afterward");
+            fx.layout()
+                .create_record(&scan, &when(3), &formats(format), false)
+                .unwrap();
+            let record = fx.layout().list_records().remove(0);
+            fx.assert_restores(&record.id(), "changed afterward");
+        }
+    }
+
+    #[test]
+    fn does_not_publish_an_incomplete_record() {
+        for format in FORMATS {
+            let fx = Fixture::new();
+            fx.record("gen-a", "record", format);
+            let before = snapshot(&fx.folder);
+
+            write(&fx.save, "content");
+            let scan = fx.scan();
+            fx.save.remove().unwrap();
+            let info = fx
+                .layout()
+                .create_record(&scan, &when(3), &formats(format), false)
+                .unwrap();
+            assert!(info.discarded && !info.successful());
+            assert_eq!(before, snapshot(&fx.folder));
+        }
+    }
+
+    #[test]
+    fn compares_new_records_to_the_newest_intact_one() {
+        let fx = Fixture::new();
+        let layout = || BackupLayout::new(fx.root.joined("backups"));
+        let latest = || {
+            layout()
+                .latest_record(GAME, &[], false, &Default::default(), false, None)
+                .map(|x| x.scan.found_files.into_values().next().unwrap().hash)
+        };
+
+        fx.back_up("legacy", 2, BackupFormat::Simple, Retention::default());
+        assert_eq!(None, latest());
+        let record = fx.record("gen-a", "record", BackupFormat::Zip);
+        assert_eq!(Some(sha1(s("record"))), latest());
+        write(&record.joined("backup-20260101T000000Z.zip"), "damaged");
+        assert_eq!(None, latest());
+    }
+
+    #[test]
+    fn recognizes_and_validates_games_that_only_have_records() {
+        let fx = Fixture::new();
+        // The folder name isn't necessarily the game's name.
+        let folder = fx.root.joined("backups/renamed");
+        let record = folder.joined("gen-a");
+        let files = [(fx.save.render(), "content")];
+        fx.record_in(&record, "gen-a", &files, fx.drives(), BackupFormat::Simple);
+
+        let layout = || BackupLayout::new(fx.root.joined("backups"));
+        assert_eq!(vec![s(GAME)], layout().restorable_games());
+        assert_eq!(1, layout().game_layout(GAME).list_records().len());
+        assert!(layout().validate_game(GAME, BackupId::Latest));
+        record.joined("drive-0").remove().unwrap();
+        assert!(!layout().validate_game(GAME, BackupId::Latest));
     }
 
     #[test]

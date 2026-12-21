@@ -702,7 +702,12 @@ impl GameLayout {
         locked: Option<bool>,
         comment: Option<&str>,
     ) -> Result<(), Error> {
-        self.check_editable(id)?;
+        if let MappingState::Record { id } = &self.mapping_state {
+            return Err(Error::BackupRecordIsReadOnly { id: id.clone() });
+        }
+        if self.edit_record(id, locked, comment)? {
+            return Ok(());
+        }
 
         // Another title can have backed up to this directory since the restore scan.
         let mut current = Self::load(self.path.clone()).map_err(|why| Error::UnreadableBackupMapping {
@@ -828,13 +833,18 @@ impl GameLayout {
         only_constructive_backups: bool,
         wine_redirect: Option<&semantic::Wine>,
     ) -> Option<ScanInfo> {
+        let id = match &self.mapping_state {
+            MappingState::Record { id } => BackupId::Named(id.clone()),
+            _ => BackupId::Latest,
+        };
+
         if self.mapping.backups.is_empty() {
             None
         } else {
             Some(ScanInfo {
                 game_name: self.mapping.name.clone(),
                 found_files: self.restorable_files(
-                    &BackupId::Latest,
+                    &id,
                     scan_kind,
                     redirects,
                     reverse_redirects_on_restore,
@@ -2763,6 +2773,8 @@ impl BackupLayout {
                         log::warn!("Ignoring unloadable mapping: {:?} | {:?}", mapping_file, e);
                     }
                 }
+            } else if let Some(name) = record::find_game_name(&game_dir) {
+                overall.entry(name).or_insert(game_dir);
             }
         }
 
@@ -2826,6 +2838,13 @@ impl BackupLayout {
             };
         }
 
+        if backup_id == BackupId::Latest {
+            let layout = self.game_layout(name);
+            if layout.mapping_state == MappingState::Missing {
+                return layout.has_only_intact_records();
+            }
+        }
+
         self.contains_game(name)
             && self
                 .try_game_layout(name)
@@ -2879,6 +2898,39 @@ impl BackupLayout {
         } else {
             None
         }
+    }
+
+    /// Like [`Self::latest_backup`], but for the newest self-contained record.
+    /// This is only meant for deciding whether to create another one.
+    pub fn latest_record(
+        &self,
+        name: &str,
+        redirects: &[RedirectConfig],
+        reverse_redirects_on_restore: bool,
+        toggled_paths: &ToggledPaths,
+        only_constructive: bool,
+        wine_redirect: Option<&semantic::Wine>,
+    ) -> Option<LatestBackup> {
+        let layout = self.game_layout(name);
+        let newest = layout.list_records().pop()?;
+        // Check all of its content, so that we replace a damaged record.
+        let record = layout.select(&newest.id()).ok()?;
+        Some(LatestBackup {
+            scan: record.latest_backup(
+                ScanKind::Backup,
+                redirects,
+                reverse_redirects_on_restore,
+                toggled_paths,
+                only_constructive,
+                wine_redirect,
+            )?,
+            when: *newest.when(),
+            registry_content: if cfg!(target_os = "windows") {
+                record.registry_content(&newest.id())
+            } else {
+                None
+            },
+        })
     }
 
     fn generate_total_rename(original_name: &str) -> String {

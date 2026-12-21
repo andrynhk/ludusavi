@@ -50,6 +50,10 @@
   * GUI: You can now set the theme to `System` to match the computer's light/dark mode.
   * CLI: You can now validate backups from the command line with `ludusavi validate`.
     ([Contributed by FartmanAndBurps](https://github.com/mtkennerly/ludusavi/pull/677))
+  * CLI: _Experimental_:
+    You can now use `ludusavi backup --self-contained` to store each backup in its own folder,
+    which can be copied to another computer without conflicting with its existing backups.
+    For more information, see [the help documentation](/docs/help/backup-structure.md).
   * CLI: In `--api` mode, the `backup` command now outputs a `tags` field based on manifest tags.
     ([Contributed by ChrisJr404](https://github.com/mtkennerly/ludusavi/pull/645))
 * Fixed:

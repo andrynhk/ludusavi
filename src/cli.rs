@@ -267,6 +267,7 @@ fn run_inner(
             compression_level,
             full_limit,
             differential_limit,
+            self_contained,
             cloud_sync,
             no_cloud_sync,
             dump_registry,
@@ -390,15 +391,26 @@ fn run_inner(
                 let game = &manifest.0[name];
 
                 let wine_ctx = prefix_candidates.for_game(name, &config);
-                let previous = layout.latest_backup(
-                    name,
-                    ScanKind::Backup,
-                    &config.redirects,
-                    config.restore.reverse_redirects,
-                    &config.restore.toggled_paths,
-                    config.backup.only_constructive,
-                    wine_ctx.as_ref(),
-                );
+                let previous = if self_contained {
+                    layout.latest_record(
+                        name,
+                        &config.redirects,
+                        config.restore.reverse_redirects,
+                        &config.restore.toggled_paths,
+                        config.backup.only_constructive,
+                        wine_ctx.as_ref(),
+                    )
+                } else {
+                    layout.latest_backup(
+                        name,
+                        ScanKind::Backup,
+                        &config.redirects,
+                        config.restore.reverse_redirects,
+                        &config.restore.toggled_paths,
+                        config.backup.only_constructive,
+                        wine_ctx.as_ref(),
+                    )
+                };
 
                 if filter.excludes(games_specified, previous.is_some(), &game.cloud) {
                     log::trace!("[{name}] excluded by backup filter");
@@ -432,6 +444,21 @@ fn run_inner(
                 let retention = config
                     .backup_retention_for_game(name)
                     .with_limits(full_limit, differential_limit);
+                let back_up = || {
+                    let mut layout = layout.game_layout(name);
+                    let now = chrono::Utc::now();
+                    if self_contained {
+                        layout.create_record(&scan_info, &now, &backup_format(), config.backup.only_constructive)
+                    } else {
+                        layout.back_up(
+                            &scan_info,
+                            &now,
+                            &backup_format(),
+                            retention,
+                            config.backup.only_constructive,
+                        )
+                    }
+                };
                 let backup_info = if preview || ignored {
                     None
                 } else if ask_downgrade
@@ -447,23 +474,11 @@ fn run_inner(
                         &TRANSLATOR.backup_is_newer_than_current_data(),
                         &TRANSLATOR.back_up_one_game_confirm(name),
                     ) {
-                        Ok(true) => layout.game_layout(name).back_up(
-                            &scan_info,
-                            &chrono::Utc::now(),
-                            &backup_format(),
-                            retention,
-                            config.backup.only_constructive,
-                        ),
+                        Ok(true) => back_up(),
                         Ok(false) | Err(_) => None,
                     }
                 } else {
-                    layout.game_layout(name).back_up(
-                        &scan_info,
-                        &chrono::Utc::now(),
-                        &backup_format(),
-                        retention,
-                        config.backup.only_constructive,
-                    )
+                    back_up()
                 };
                 log::trace!("step {i} completed");
                 if !scan_info.can_report_game() {
@@ -860,7 +875,10 @@ fn run_inner(
                 };
 
                 let mut layout = layout.game_layout(&game);
-                layout.check_editable(&backup)?;
+                let locked = (lock || unlock).then_some(lock && !unlock);
+                if layout.edit_record(&backup, locked, comment.as_deref())? {
+                    return Ok(());
+                }
                 layout.validate_id(&backup)?;
 
                 if lock {
@@ -1436,6 +1454,7 @@ fn run_inner(
                         compression_level,
                         full_limit,
                         differential_limit,
+                        self_contained: false,
                         cloud_sync,
                         no_cloud_sync,
                         dump_registry: Default::default(),
@@ -1595,6 +1614,7 @@ fn run_inner(
                                 compression_level,
                                 full_limit,
                                 differential_limit,
+                                self_contained: false,
                                 cloud_sync,
                                 no_cloud_sync,
                                 dump_registry: false,

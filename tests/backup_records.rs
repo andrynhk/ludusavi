@@ -28,6 +28,12 @@ fn run(root: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn list(root: &Path) -> Vec<serde_json::Value> {
+    let output = run(root, &["backups", "--api"]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    json["games"]["Game"]["backups"].as_array().unwrap().clone()
+}
+
 /// Write a folder with a mapping and one file, returning the mapping's content.
 fn write_backup(folder: &Path, save: &Path, content: &str) -> String {
     let save = save.to_str().unwrap().replace('\\', "/");
@@ -51,7 +57,7 @@ fn write_backup(folder: &Path, save: &Path, content: &str) -> String {
 }
 
 #[test]
-fn can_restore_a_record_but_not_edit_it() {
+fn can_list_restore_and_edit_a_record() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let save = root.join("saves/save.dat");
@@ -82,14 +88,8 @@ fn can_restore_a_record_but_not_edit_it() {
         )
     };
 
-    let output = run(&root, &["backups", "--api"]);
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let names: Vec<_> = json["games"]["Game"]["backups"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|x| x["name"].as_str().unwrap())
-        .collect();
+    let backups = list(&root);
+    let names: Vec<_> = backups.iter().map(|x| x["name"].as_str().unwrap()).collect();
     assert_eq!(vec![ID, "."], names);
 
     let output = restore(&["--backup", ID]);
@@ -106,9 +106,15 @@ fn can_restore_a_record_but_not_edit_it() {
     assert_eq!(Some(1), output.status.code(), "{output:?}");
     assert_eq!("live", fs::read_to_string(&save).unwrap());
 
-    let output = run(&root, &["backups", "edit", "--backup", ID, "--lock"]);
-    assert_eq!(Some(1), output.status.code(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains(ID), "{output:?}");
+    let output = run(&root, &["backups", "edit", "--backup", ID, "--lock", "--comment", "hi"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(mapping, fs::read_to_string(record.join("mapping.yaml")).unwrap());
+    let edited = &list(&root)[0];
+    assert_eq!(
+        (ID, "hi"),
+        (edited["name"].as_str().unwrap(), edited["comment"].as_str().unwrap())
+    );
+    assert_eq!(true, edited["locked"]);
 
     fs::write(record.join("mapping.yaml"), &mapping[..mapping.len() - 5]).unwrap();
     let output = restore(&["--backup", ID]);
@@ -116,4 +122,58 @@ fn can_restore_a_record_but_not_edit_it() {
     assert_eq!("live", fs::read_to_string(&save).unwrap());
 
     assert_eq!(legacy, fs::read_to_string(game.join("mapping.yaml")).unwrap());
+}
+
+#[test]
+fn can_create_records_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let save = root.join("saves/save.dat");
+    fs::create_dir_all(save.parent().unwrap()).unwrap();
+    let manifest = serde_json::json!({
+        "Game": { "files": { save.to_str().unwrap().replace('\\', "/"): { "tags": ["save"] } } }
+    });
+    fs::write(root.join("manifest.yaml"), manifest.to_string()).unwrap();
+
+    let back_up = |extra: &[&str]| {
+        let args = [
+            &["backup", "--force", "--no-cloud-sync", "--self-contained", "--api"],
+            extra,
+        ];
+        let output = run(root, &args.concat());
+        assert!(output.status.success(), "{output:?}");
+    };
+
+    fs::write(&save, "v1").unwrap();
+    back_up(&["--preview"]);
+    assert!(!root.join("backups").exists());
+    back_up(&[]);
+    let first = list(root);
+    assert_eq!(1, first.len());
+
+    // There's no need for another one if nothing changed.
+    back_up(&["--format", "zip"]);
+    assert_eq!(first, list(root));
+
+    fs::write(&save, "v2").unwrap();
+    back_up(&["--format", "zip"]);
+    let both = list(root);
+    assert_eq!(2, both.len());
+    assert!(!root.join("backups/Game/mapping.yaml").exists());
+
+    for (backup, expected) in both.iter().zip(["v1", "v2"]) {
+        let id = backup["name"].as_str().unwrap();
+        fs::write(&save, "live").unwrap();
+        let output = run(root, &["restore", "--force", "--no-cloud-sync", "--backup", id]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(expected, fs::read_to_string(&save).unwrap());
+    }
+
+    // Normal backups are still independent.
+    let output = run(root, &["backup", "--force", "--no-cloud-sync"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(3, list(root).len());
+
+    let output = run(root, &["backup", "--force", "--self-contained", "--full-limit", "2"]);
+    assert_eq!(Some(2), output.status.code(), "{output:?}");
 }
