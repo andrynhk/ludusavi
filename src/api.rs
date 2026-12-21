@@ -500,7 +500,9 @@ impl Ludusavi {
             .par_iter()
             .map(|name| {
                 let mut layout = self.layout.game_layout(name);
-                let backups = layout.get_backups();
+                // The newest legacy backup stays last.
+                let mut backups = layout.list_records();
+                backups.extend(layout.get_backups());
                 let display_title = self.config.display_name(name);
                 let backup_dir = layout.path;
                 (name, display_title, backup_dir, backups)

@@ -14,9 +14,11 @@
 //! Records are immutable and only used when requested by ID.
 //! Ludusavi can read them, but does not create them yet.
 
+use std::collections::BTreeSet;
+
 use sha1::Digest;
 
-use super::{GameLayout, IndividualMapping, IndividualMappingFile, MappingState, SOLO};
+use super::{Backup, GameLayout, IndividualMapping, IndividualMappingFile, MappingState, SOLO};
 use crate::{
     path::StrictPath,
     prelude::{AnyError, Error},
@@ -55,6 +57,7 @@ struct RecordFingerprint {
 
 impl RecordManifest {
     fn load(folder: &StrictPath) -> Result<Self, AnyError> {
+        check_no_symlinks(folder, MANIFEST)?;
         let content = folder
             .joined(MANIFEST)
             .try_read()
@@ -73,6 +76,19 @@ fn is_plain_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', ':'])
 }
 
+/// A record must hold its own data, so that a copy of its folder is complete.
+/// The path is relative to the record.
+fn check_no_symlinks(folder: &StrictPath, path: &str) -> Result<(), AnyError> {
+    let mut current = folder.as_std_path_buf()?;
+    for part in path.split(['/', '\\']).filter(|x| !matches!(*x, "" | ".")) {
+        current.push(part);
+        if std::fs::symlink_metadata(&current).is_ok_and(|x| x.is_symlink()) {
+            return Err(format!("{path}: symbolic links are not allowed").into());
+        }
+    }
+    Ok(())
+}
+
 fn check_fingerprint(what: &str, expected: (&str, u64), actual: (&str, u64)) -> Result<(), AnyError> {
     if expected.1 != actual.1 {
         return Err(format!("{what}: expected {} bytes, but found {}", expected.1, actual.1).into());
@@ -83,10 +99,8 @@ fn check_fingerprint(what: &str, expected: (&str, u64), actual: (&str, u64)) -> 
     Ok(())
 }
 
-/// Find the folders for a record ID within a game's backup folder.
-/// This includes copies under another folder name (such as from a file sync conflict)
-/// and folders with the right name but an unreadable manifest.
-fn find(game_folder: &StrictPath, id: &str) -> Vec<(StrictPath, Result<RecordManifest, AnyError>)> {
+/// Find every folder that looks like a record within a game's backup folder.
+fn find_all(game_folder: &StrictPath) -> Vec<(String, Result<RecordManifest, AnyError>)> {
     let Ok(entries) = game_folder.read_dir() else {
         return vec![];
     };
@@ -101,15 +115,24 @@ fn find(game_folder: &StrictPath, id: &str) -> Vec<(StrictPath, Result<RecordMan
 
     names
         .into_iter()
-        .filter_map(|name| {
-            let folder = game_folder.joined(&name);
-            let manifest = RecordManifest::load(&folder);
-            let relevant = match &manifest {
-                Ok(manifest) => manifest.id == id,
-                Err(_) => name == id,
-            };
-            relevant.then_some((folder, manifest))
+        .map(|name| {
+            let manifest = RecordManifest::load(&game_folder.joined(&name));
+            (name, manifest)
         })
+        .collect()
+}
+
+/// Find the folders for a specific record ID.
+/// This includes copies under another folder name (such as from a file sync conflict)
+/// and folders with the right name but an unreadable manifest.
+fn find(game_folder: &StrictPath, id: &str) -> Vec<(StrictPath, Result<RecordManifest, AnyError>)> {
+    find_all(game_folder)
+        .into_iter()
+        .filter(|(name, manifest)| match manifest {
+            Ok(manifest) => manifest.id == id,
+            Err(_) => name == id,
+        })
+        .map(|(name, manifest)| (game_folder.joined(&name), manifest))
         .collect()
 }
 
@@ -126,9 +149,36 @@ impl GameLayout {
     /// A record's layout is only returned if all of its content is intact.
     pub fn select(self, id: &BackupId) -> Result<Self, Error> {
         match self.record_id(id) {
-            Some(id) => self.load_record(id),
+            Some(id) => self.load_record(id, true),
             None => Ok(self),
         }
+    }
+
+    /// Summarize the usable records, named by their IDs.
+    /// To keep this fast, it checks their metadata, but doesn't read all of their files.
+    pub fn list_records(&self) -> Vec<Backup> {
+        let ids: BTreeSet<_> = find_all(&self.path)
+            .into_iter()
+            .filter_map(|(name, manifest)| match manifest {
+                Ok(manifest) => Some(manifest.id),
+                Err(e) => {
+                    log::warn!("[{}] ignoring backup record: {name} | {e}", self.mapping.name);
+                    None
+                }
+            })
+            .collect();
+
+        let mut records: Vec<_> = ids
+            .into_iter()
+            .filter(|id| self.record_id(&BackupId::Named(id.clone())).is_some())
+            .filter_map(|id| {
+                let mut full = self.load_record(&id, false).ok()?.mapping.backups.pop_front()?;
+                full.name = id;
+                Some(Backup::Full(full))
+            })
+            .collect();
+        records.sort_by_key(|x| *x.when());
+        records
     }
 
     /// Fails if the ID belongs to a record, since those are immutable.
@@ -151,7 +201,7 @@ impl GameLayout {
         }
     }
 
-    fn load_record(&self, id: &str) -> Result<Self, Error> {
+    fn load_record(&self, id: &str, check_content: bool) -> Result<Self, Error> {
         let invalid = |folder: &StrictPath, why: AnyError| {
             log::error!("[{}] invalid backup record: {folder:?} | {why}", self.mapping.name);
             Error::InvalidBackupRecord {
@@ -175,7 +225,13 @@ impl GameLayout {
         // Any others are copies of the same record, so one intact copy is enough.
         let mut error = None;
         for (folder, manifest) in candidates {
-            match Self::load_record_from(&folder, manifest, &self.mapping.name) {
+            let loaded = Self::load_record_from(&folder, manifest, &self.mapping.name).and_then(|layout| {
+                if check_content {
+                    layout.check_record_content()?;
+                }
+                Ok(layout)
+            });
+            match loaded {
                 Ok(layout) => return Ok(layout),
                 Err(e) => {
                     let e = invalid(&folder, e);
@@ -190,6 +246,8 @@ impl GameLayout {
         if manifest.game != game {
             return Err(format!("belongs to another game: {}", manifest.game).into());
         }
+
+        check_no_symlinks(folder, "mapping.yaml")?;
 
         // Parse the same bytes that we check.
         let content = Self::mapping_file(folder)
@@ -208,7 +266,6 @@ impl GameLayout {
             mapping_state: MappingState::Record { id: manifest.id },
         };
         layout.check_record_mapping(game)?;
-        layout.check_record_content()?;
         Ok(layout)
     }
 
@@ -257,6 +314,7 @@ impl GameLayout {
     pub(super) fn check_record_content(&self) -> Result<(), AnyError> {
         let full = self.mapping.backups.front().ok_or("Backup is missing")?;
         let folder = self.path.joined(&full.name);
+        check_no_symlinks(&self.path, &full.name)?;
         let mut archive = match full.format() {
             BackupFormat::Simple => None,
             BackupFormat::Zip => {
@@ -270,10 +328,11 @@ impl GameLayout {
             let original = StrictPath::new(file);
             let mut digest = sha1::Sha1::new();
             let stored = match &mut archive {
-                None => Self::digest_file(
-                    &self.mapping.game_file_immutable(&self.path, &original, &full.name),
-                    &mut digest,
-                ),
+                None => {
+                    let file = self.mapping.game_file_immutable(&self.path, &original, &full.name);
+                    check_no_symlinks(&self.path, file.raw())?;
+                    Self::digest_file(&file, &mut digest)
+                }
                 Some(archive) => Self::digest_zip_member(
                     archive,
                     &self.mapping.game_file_for_zip_immutable(&original),
@@ -295,6 +354,7 @@ impl GameLayout {
                         if !file.exists() {
                             continue;
                         }
+                        check_no_symlinks(&folder, name)?;
                         Self::digest_file(&file, &mut digest)
                     }
                     Some(archive) => {
@@ -713,6 +773,73 @@ mod tests {
         )
         .unwrap();
         assert!(fx.rejection("gen-a").contains("checksum mismatch"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_even_if_the_content_matches() {
+        for (format, links) in [
+            (
+                BackupFormat::Simple,
+                vec![MANIFEST, "mapping.yaml", "drive-0", "<save>"],
+            ),
+            (
+                BackupFormat::Zip,
+                vec![MANIFEST, "mapping.yaml", "backup-20260101T000000Z.zip"],
+            ),
+        ] {
+            for link in links {
+                let fx = Fixture::new();
+                let folder = fx.record("gen-a", "content", format);
+                fx.record("gen-b", "sibling", format);
+                let path = match link {
+                    "<save>" => format!("drive-0/{}", fx.save.split_drive().1),
+                    link => s(link),
+                };
+                let inside = folder.as_std_path_buf().unwrap().join(path);
+                let outside = fx.root.as_std_path_buf().unwrap().join("outside");
+                std::fs::rename(&inside, &outside).unwrap();
+                std::os::unix::fs::symlink(&outside, &inside).unwrap();
+
+                let why = fx.rejection("gen-a");
+                assert!(why.contains("symbolic links"), "{link}: {why}");
+                // An unusable record doesn't affect others.
+                fx.assert_restores(&id("gen-b"), "sibling");
+            }
+        }
+    }
+
+    #[test]
+    fn lists_usable_records_separately_from_legacy_history() {
+        for format in FORMATS {
+            let fx = Fixture::new();
+            fx.back_up("legacy", 2, format, Retention::new(2, 0));
+            assert!(fx.layout().list_records().is_empty());
+
+            fx.record("gen-b", "b", format);
+            fx.record("gen-a", "a", format);
+            // An identical copy isn't another backup.
+            let files = [(fx.save.render(), "a")];
+            fx.record_in(&fx.folder.joined("gen-a copy"), "gen-a", &files, fx.drives(), format);
+            // Neither incomplete nor ambiguous records can be restored.
+            write(&fx.record("gen-c", "c", format).joined("mapping.yaml"), "");
+            write(&fx.record("gen-d", "d", format).joined(MANIFEST), "");
+            fx.record("gen-e", "e", format);
+            let files = [(fx.save.render(), "E")];
+            fx.record_in(&fx.folder.joined("gen-e copy"), "gen-e", &files, fx.drives(), format);
+            let before = snapshot(&fx.folder);
+
+            let records = fx.layout().list_records();
+            assert_eq!(
+                vec![(id("gen-a"), when(1)), (id("gen-b"), when(1))],
+                records.iter().map(|x| (x.id(), *x.when())).collect::<Vec<_>>()
+            );
+            for record in records {
+                assert!(fx.layout().select(&record.id()).unwrap().is_record());
+            }
+            assert_eq!(1, fx.layout().get_backups().len());
+            assert_eq!(before, snapshot(&fx.folder));
+        }
     }
 
     #[test]

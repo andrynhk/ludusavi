@@ -82,6 +82,16 @@ fn can_restore_a_record_but_not_edit_it() {
         )
     };
 
+    let output = run(&root, &["backups", "--api"]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let names: Vec<_> = json["games"]["Game"]["backups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(vec![ID, "."], names);
+
     let output = restore(&["--backup", ID]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!("record", fs::read_to_string(&save).unwrap());

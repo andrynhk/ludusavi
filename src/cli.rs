@@ -903,7 +903,9 @@ fn run_inner(
                     .progress_count(games.len() as u64)
                     .map(|name| {
                         let mut layout = layout.game_layout(name);
-                        let backups = layout.get_backups();
+                        // The newest legacy backup stays last.
+                        let mut backups = layout.list_records();
+                        backups.extend(layout.get_backups());
                         let display_title = config.display_name(name);
                         let backup_dir = layout.path;
                         (name, display_title, backup_dir, backups)
