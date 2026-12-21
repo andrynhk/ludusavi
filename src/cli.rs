@@ -33,7 +33,7 @@ use crate::{
         manifest::Manifest,
     },
     scan::{
-        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, TitleFinder,
+        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanInfo, ScanKind, SteamShortcuts, TitleFinder,
         TitleQuery, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
     },
     watch, wrap,
@@ -682,12 +682,25 @@ fn run_inner(
 
             let step = |i, name| {
                 log::trace!("step {i} / {}: {name}", games.len());
-                let mut layout = layout.game_layout(name);
+                let requested = backup_id.as_ref().unwrap_or(&BackupId::Latest);
+                let mut layout = match layout.game_layout(name).select(requested) {
+                    Ok(layout) => layout,
+                    Err(error) => {
+                        log::trace!("step {i} completed (unusable backup)");
+                        return Some((
+                            config.display_name(name),
+                            ScanInfo::default(),
+                            None,
+                            OperationStepDecision::Processed,
+                            Some(Err(error)),
+                        ));
+                    }
+                };
 
                 let wine_ctx = prefix_candidates.for_game(name, &config);
                 let scan_info = layout.scan_for_restoration(
                     name,
-                    backup_id.as_ref().unwrap_or(&BackupId::Latest),
+                    requested,
                     &config.redirects,
                     config.restore.reverse_redirects,
                     &config.restore.toggled_paths,
@@ -703,6 +716,7 @@ fn run_inner(
                 };
 
                 if let Some(backup) = &backup
+                    && !layout.is_record()
                     && let Some(BackupId::Named(scanned_backup)) = scan_info.backup.as_ref().map(|x| x.id())
                     && backup != &scanned_backup
                 {
@@ -846,6 +860,7 @@ fn run_inner(
                 };
 
                 let mut layout = layout.game_layout(&game);
+                layout.check_editable(&backup)?;
                 layout.validate_id(&backup)?;
 
                 if lock {

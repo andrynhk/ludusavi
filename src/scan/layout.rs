@@ -1,3 +1,5 @@
+mod record;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::Write,
@@ -594,6 +596,11 @@ enum MappingState {
     Ok,
     Missing,
     Unreadable(String),
+    /// This is a self-contained record rather than the game's main history.
+    /// It is read-only and can only be looked up by its ID.
+    Record {
+        id: String,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -666,6 +673,9 @@ impl GameLayout {
         if let MappingState::Unreadable(why) = &self.mapping_state {
             return Err(Error::UnreadableBackupMapping { path, why: why.clone() });
         }
+        if let MappingState::Record { id } = &self.mapping_state {
+            return Err(Error::BackupRecordIsReadOnly { id: id.clone() });
+        }
 
         if let Err(e) = self.mapping.save(&path) {
             // A failed rename can still have taken effect. Neither the previous
@@ -692,6 +702,8 @@ impl GameLayout {
         locked: Option<bool>,
         comment: Option<&str>,
     ) -> Result<(), Error> {
+        self.check_editable(id)?;
+
         // Another title can have backed up to this directory since the restore scan.
         let mut current = Self::load(self.path.clone()).map_err(|why| Error::UnreadableBackupMapping {
             path: Self::mapping_file(&self.path),
@@ -727,6 +739,11 @@ impl GameLayout {
     }
 
     pub fn verify_id(&self, id: &BackupId) -> BackupId {
+        if self.is_record() {
+            // No fallback, so that a mismatched ID finds nothing.
+            return id.clone();
+        }
+
         match id {
             BackupId::Latest => id.clone(),
             BackupId::Named(name) => {
@@ -756,6 +773,13 @@ impl GameLayout {
     }
 
     pub fn find_by_id(&self, id: &BackupId) -> Option<(&FullBackup, Option<&DifferentialBackup>)> {
+        if let MappingState::Record { id: record } = &self.mapping_state {
+            return match id {
+                BackupId::Named(id) if id == record => self.mapping.backups.front().map(|full| (full, None)),
+                _ => None,
+            };
+        }
+
         match id {
             BackupId::Latest => self.mapping.latest_backup(),
             BackupId::Named(id) => {
@@ -1770,6 +1794,9 @@ impl GameLayout {
 
     /// Handle legacy/irregular backups.
     pub fn migrate_backups(&mut self, save: bool) -> Result<(), Error> {
+        if self.is_record() {
+            return Ok(());
+        }
         self.migrate_legacy_backup(save)?;
         if self.migrate_initial_empty_backup().is_some() && save {
             self.save()?;
@@ -2338,6 +2365,7 @@ impl GameLayout {
     fn mapping_error_before_backup(&self) -> Option<Error> {
         match &self.mapping_state {
             MappingState::Ok => None,
+            MappingState::Record { id } => Some(Error::BackupRecordIsReadOnly { id: id.clone() }),
             MappingState::Unreadable(why) => Some(Error::UnreadableBackupMapping {
                 path: Self::mapping_file(&self.path),
                 why: why.clone(),
@@ -2454,6 +2482,10 @@ impl GameLayout {
         on_full: impl FnOnce(&mut FullBackup),
         on_diff: impl FnOnce(&mut DifferentialBackup),
     ) {
+        if self.is_record() {
+            return;
+        }
+
         match id {
             BackupId::Latest => {
                 if let Some(full) = self.mapping.backups.back_mut() {
@@ -2513,6 +2545,9 @@ impl GameLayout {
         let Some((full, diff)) = self.find_by_id(&backup_id) else {
             return false;
         };
+        if self.is_record() {
+            return self.check_record_content().is_ok();
+        }
         self.validate_files(
             &full.name,
             full.format(),
@@ -2652,6 +2687,9 @@ impl GameLayout {
                     .map_err(|e| format!("{}: {e}", key.render()))?;
             }
             let expected_hash = format!("{:x}", digest.finalize());
+            if self.is_record() && expected_hash != file.hash {
+                return Err(format!("Backup file does not match its record: {}", key.render()).into());
+            }
             if !file.hash.is_empty() && expected_hash != file.hash {
                 // The mapping records the hash from the backup's scan. If the file changed
                 // before it was copied, then the backup is intact, but the hash is stale.
@@ -2778,6 +2816,16 @@ impl BackupLayout {
     }
 
     pub fn validate_game(&self, name: &str, backup_id: BackupId) -> bool {
+        if let BackupId::Named(id) = &backup_id
+            && GameLayout::is_record_id(id)
+        {
+            return match self.game_layout(name).select(&backup_id) {
+                // Selecting a record already checks all of its content.
+                Ok(layout) => layout.is_record() || layout.validate(backup_id),
+                Err(_) => false,
+            };
+        }
+
         self.contains_game(name)
             && self
                 .try_game_layout(name)

@@ -279,7 +279,7 @@ pub fn process(input: Option<String>, config: &Config, manifest: &Manifest) -> R
                 };
 
                 let mut layout = layout.game_layout(&game);
-                if let Err(error) = layout.validate_id(&backup) {
+                if let Err(error) = layout.check_editable(&backup).and_then(|_| layout.validate_id(&backup)) {
                     responses.push(Response::Error(response::Error {
                         message: TRANSLATOR.handle_error(&error),
                     }));

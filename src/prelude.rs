@@ -130,6 +130,13 @@ pub enum Error {
     MissingBackupMapping {
         path: StrictPath,
     },
+    InvalidBackupRecord {
+        path: StrictPath,
+        why: String,
+    },
+    BackupRecordIsReadOnly {
+        id: String,
+    },
     RestorationSourceInvalid {
         path: StrictPath,
     },

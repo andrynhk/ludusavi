@@ -7,7 +7,7 @@ use crate::{
     prelude::{Error, app_dir},
     report,
     scan::{
-        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, TitleFinder,
+        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanInfo, ScanKind, SteamShortcuts, TitleFinder,
         TitleMatch, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
     },
 };
@@ -388,12 +388,25 @@ impl Ludusavi {
 
         let step = |i, name| {
             log::trace!("step {i} / {}: {name}", games.len());
-            let mut layout = self.layout.game_layout(name);
+            let requested = backup_id.as_ref().unwrap_or(&BackupId::Latest);
+            let mut layout = match self.layout.game_layout(name).select(requested) {
+                Ok(layout) => layout,
+                Err(error) => {
+                    log::trace!("step {i} completed (unusable backup)");
+                    return Some((
+                        self.config.display_name(name),
+                        ScanInfo::default(),
+                        None,
+                        OperationStepDecision::Processed,
+                        Some(error),
+                    ));
+                }
+            };
 
             let wine_ctx = prefix_candidates.for_game(name, &self.config);
             let scan_info = layout.scan_for_restoration(
                 name,
-                backup_id.as_ref().unwrap_or(&BackupId::Latest),
+                requested,
                 &self.config.redirects,
                 self.config.restore.reverse_redirects,
                 &self.config.restore.toggled_paths,
@@ -409,6 +422,7 @@ impl Ludusavi {
             };
 
             if let Some(backup) = &backup
+                && !layout.is_record()
                 && let Some(BackupId::Named(scanned_backup)) = scan_info.backup.as_ref().map(|x| x.id())
                 && backup != &scanned_backup
             {
@@ -519,6 +533,7 @@ impl Ludusavi {
         };
 
         let mut layout = self.layout.game_layout(&game);
+        layout.check_editable(&backup)?;
         layout.validate_id(&backup)?;
 
         if let Some(locked) = locked {
