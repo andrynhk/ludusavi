@@ -2851,6 +2851,33 @@ impl BackupLayout {
                 .is_some_and(|mut layout| layout.migrate_backups(false).is_ok() && layout.validate(backup_id))
     }
 
+    /// The start of the name of each self-contained backup's folder.
+    pub const RECORD_PREFIX: &'static str = record::PREFIX;
+
+    /// Whether any of the game folders have self-contained backups.
+    /// An empty list means all games.
+    pub fn has_records(base: &StrictPath, game_folders: &[String]) -> bool {
+        let folders = |path: StrictPath| {
+            path.read_dir()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|x| x.file_type().is_ok_and(|x| x.is_dir()))
+                .map(|x| x.file_name().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+        };
+        let games = if game_folders.is_empty() {
+            folders(base.clone())
+        } else {
+            game_folders.to_vec()
+        };
+        games.into_iter().any(|game| {
+            folders(base.joined(game))
+                .iter()
+                .any(|x| x.starts_with(Self::RECORD_PREFIX))
+        })
+    }
+
     /// An empty directory list would tell Rclone to sync everything.
     pub fn cloud_game_folders<'a>(&self, games: impl Iterator<Item = &'a String>) -> Result<Vec<String>, Error> {
         games

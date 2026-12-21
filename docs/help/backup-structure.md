@@ -38,8 +38,16 @@ Some caveats:
 * A normal restore does not use these backups, even if they are newer.
 * Ludusavi never deletes these backups automatically, so you may need to delete old folders yourself.
 * These backups are not shown in the GUI yet.
-* Cloud uploads and downloads still make one side match the other,
-  so they can delete backups that only exist on the other side.
+* Cloud uploads and downloads add these backups to the other side, but never delete them.
+  If you delete one, then you need to delete it both locally and in the cloud,
+  or else the next sync will bring it back.
+* Older versions of Ludusavi don't know about these backups.
+  They leave the local folders alone, but their cloud uploads and downloads can delete them,
+  so update Ludusavi on every computer that uses the same cloud folder.
+* If your custom Rclone arguments have inclusion rules (such as `--include`),
+  then Ludusavi can't protect these backups.
+  It will refuse to sync if there are any on your computer,
+  but it can't tell if there are only some in the cloud.
 
 ## Absolute vs relative paths
 A common question is why Ludusavi stores files by their absolute path (e.g., `C:\Users\foo\save.txt`),

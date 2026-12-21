@@ -15,7 +15,10 @@
 //! Except for its lock and comment, it never changes after being published.
 //! Records are only restored when requested by ID.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use sha1::Digest;
 
@@ -29,10 +32,13 @@ use crate::{
 
 /// This must not start with `backup-` or `drive-`,
 /// because legacy cleanup deletes any such entries that it doesn't recognize.
-const PREFIX: &str = "gen-";
+pub(super) const PREFIX: &str = "gen-";
 const FORMAT_VERSION: u32 = 1;
 const MANIFEST: &str = "record.yaml";
 const ARCHIVE: &str = "backup.zip";
+
+/// Another computer or process may still be working on newer ones.
+const STALE_STAGING_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60 * 24);
 
 /// Read on its own first, since other versions may have different fields.
 #[derive(serde::Deserialize)]
@@ -145,8 +151,66 @@ fn check_fingerprint(
 fn write_staged(file: &StrictPath, content: &str) -> Result<(), AnyError> {
     let staged = file.stage()?;
     staged.path().write_with_content(content)?;
+    flush(&staged.path().as_std_path_buf()?)?;
     staged.commit()?;
     Ok(())
+}
+
+/// Make sure that a file or folder has been written to the disk, in case of a power failure.
+fn flush(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        // Not every platform and file system supports this.
+        #[cfg(unix)]
+        if let Err(e) = std::fs::File::open(path).and_then(|x| x.sync_all()) {
+            log::warn!("Unable to flush folder: {path:?} | {e}");
+        }
+        return Ok(());
+    }
+
+    #[cfg(windows)]
+    {
+        // This needs write access, which we don't have for read-only files.
+        match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(file) => file.sync_all(),
+            Err(e) => {
+                log::warn!("Unable to flush file: {path:?} | {e}");
+                Ok(())
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    std::fs::File::open(path)?.sync_all()
+}
+
+fn flush_all(folder: &Path) -> Result<(), AnyError> {
+    for entry in walkdir::WalkDir::new(folder).follow_links(false).contents_first(true) {
+        flush(entry?.path())?;
+    }
+    Ok(())
+}
+
+/// If Ludusavi was killed while creating a record, then its staging folder is left behind.
+fn remove_stale_staging_folders(game_folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(game_folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let ours = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(StrictPath::TEMP_FILE_PREFIX);
+        let stale = entry.metadata().is_ok_and(|x| {
+            x.is_dir()
+                && x.modified()
+                    .is_ok_and(|x| x.elapsed().is_ok_and(|x| x > STALE_STAGING_AGE))
+        });
+        if ours && stale {
+            log::debug!("Removing stale staging folder: {:?}", entry.path());
+            if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                log::warn!("Unable to remove stale staging folder: {:?} | {e}", entry.path());
+            }
+        }
+    }
 }
 
 /// Find every folder that looks like a record within a game's backup folder.
@@ -325,6 +389,7 @@ impl GameLayout {
         // Work in a folder that isn't recognized as a record, and rename it once it's complete.
         // Until then, it's deleted automatically if anything goes wrong.
         let parent = self.path.as_std_path_buf()?;
+        remove_stale_staging_folders(&parent);
         let mut builder = tempfile::Builder::new();
         builder.prefix(StrictPath::TEMP_FILE_PREFIX).rand_bytes(16);
         #[cfg(unix)]
@@ -394,8 +459,13 @@ impl GameLayout {
         if target.symlink_metadata().is_ok() {
             return Err(format!("already exists: {}", target.display()).into());
         }
+        flush_all(staging.path())?;
         std::fs::rename(staging.path(), &target)?;
         let _ = staging.keep();
+        // The game's folder and its parent may be new as well.
+        for folder in parent.ancestors().take(3) {
+            let _ = flush(folder);
+        }
         log::info!("[{}] created backup record: {id}", self.mapping.name);
         Ok(Some(info))
     }
@@ -1392,6 +1462,31 @@ mod tests {
             assert!(info.discarded && !info.successful());
             assert_eq!(before, snapshot(&fx.folder));
         }
+    }
+
+    #[test]
+    fn removes_only_stale_staging_folders() {
+        let fx = Fixture::new();
+        fx.record("gen-a", "record", BackupFormat::Simple);
+        let folder = fx.folder.as_std_path_buf().unwrap();
+        let stale = std::time::SystemTime::now() - STALE_STAGING_AGE * 2;
+        for (name, old) in [
+            (".ludusavi-tmp-old", true),
+            (".ludusavi-tmp-new", false),
+            ("unrelated", true),
+            ("gen-a", true),
+        ] {
+            write(&fx.folder.joined(name).joined("file"), "content");
+            if old {
+                filetime::set_file_mtime(folder.join(name), stale.into()).unwrap();
+            }
+        }
+
+        fx.create("content", BackupFormat::Simple).unwrap();
+        assert!(!folder.join(".ludusavi-tmp-old").exists());
+        assert!(folder.join(".ludusavi-tmp-new").exists());
+        assert!(folder.join("unrelated").exists());
+        assert!(folder.join("gen-a").exists());
     }
 
     #[test]
