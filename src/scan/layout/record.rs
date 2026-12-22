@@ -1525,6 +1525,27 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_legacy_history_does_not_hide_records() {
+        for content in [None, Some("invalid: [")] {
+            let fx = Fixture::new();
+            fx.back_up("legacy", 1, BackupFormat::Simple, Retention::default());
+            fx.record("gen-a", "record", BackupFormat::Simple);
+            let mapping = fx.folder.joined("mapping.yaml");
+            mapping.remove().unwrap();
+            if let Some(content) = content {
+                write(&mapping, content);
+            }
+
+            let layout = BackupLayout::new(fx.root.joined("backups"));
+            assert!(layout.restorable_game_set().contains(GAME));
+            assert!(layout.validate_game(GAME, BackupId::Named(s("gen-a"))));
+            assert!(!layout.validate_game(GAME, BackupId::Latest));
+            assert_eq!(1, fx.layout().list_records().len());
+            assert!(fx.layout().select(&BackupId::Named(s("gen-a"))).is_ok());
+        }
+    }
+
+    #[test]
     fn records_survive_later_legacy_backups() {
         for format in FORMATS {
             // The first limit reuses the special `.` backup in the simple format.

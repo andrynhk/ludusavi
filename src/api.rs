@@ -164,7 +164,7 @@ impl Ludusavi {
             );
             match changes {
                 Ok(changes) => {
-                    if !changes.is_empty() {
+                    if changes.iter().any(CloudChange::can_conflict) {
                         match resolve_cloud_conflict {
                             Some(direction @ SyncDirection::Download) => {
                                 // We need to download before the new backup
@@ -374,7 +374,7 @@ impl Ludusavi {
             );
             match changes {
                 Ok(changes) => {
-                    if !changes.is_empty() {
+                    if changes.iter().any(CloudChange::can_conflict) {
                         match resolve_cloud_conflict {
                             Some(direction) => {
                                 if let Err(e) = self.sync_cloud(
@@ -653,31 +653,9 @@ fn evaluate_games(
     requested: Vec<String>,
     title_finder: &TitleFinder,
 ) -> Result<Vec<String>, Error> {
-    if requested.is_empty() {
-        return Ok(default().into_iter().collect());
-    }
-
-    let mut valid = BTreeSet::new();
-    let mut invalid = BTreeSet::new();
-
-    for game in requested {
-        match title_finder.find_one_by_name(&game) {
-            Some(found) => {
-                valid.insert(found);
-            }
-            None => {
-                invalid.insert(game);
-            }
-        }
-    }
-
-    if !invalid.is_empty() {
-        return Err(Error::CliUnrecognizedGames {
-            games: invalid.into_iter().collect(),
-        });
-    }
-
-    Ok(valid.into_iter().collect())
+    title_finder
+        .evaluate_games(default, requested)
+        .map_err(|games| Error::CliUnrecognizedGames { games })
 }
 
 #[cfg(test)]

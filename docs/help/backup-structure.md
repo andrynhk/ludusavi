@@ -39,6 +39,7 @@ Some caveats:
 * Ludusavi never deletes these backups automatically, so you may need to delete old folders yourself.
 * These backups are not shown in the GUI yet.
 * Cloud uploads and downloads add these backups to the other side, but never delete them.
+  They don't count as a conflict if they're only on one side.
   If you delete one, then you need to delete it both locally and in the cloud,
   or else the next sync will bring it back.
 * Older versions of Ludusavi don't know about these backups.

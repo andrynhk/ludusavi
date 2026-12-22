@@ -56,6 +56,18 @@ pub struct CloudChange {
     pub change: ScanChange,
 }
 
+impl CloudChange {
+    /// Self-contained backups are only ever added to the other side,
+    /// so it's not a conflict if one side doesn't have them yet.
+    pub fn can_conflict(&self) -> bool {
+        !self
+            .path
+            .split('/')
+            .nth(1)
+            .is_some_and(|x| x.starts_with(BackupLayout::RECORD_PREFIX))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum RcloneProcessEvent {
     Progress { current: f32, max: f32 },
@@ -1066,6 +1078,24 @@ mod tests {
         let progress = args.iter().position(|x| x == "--progress").unwrap();
         let no_progress = args.iter().position(|x| x == "--progress=false").unwrap();
         assert!(progress < no_progress);
+    }
+
+    #[test]
+    fn self_contained_backups_cannot_conflict() {
+        for (path, expected) in [
+            ("Game/gen-20260101T000000Z-abc/record.yaml", false),
+            ("Game/gen-20260101T000000Z-abc/drive-0/gen-1/save", false),
+            ("Game/mapping.yaml", true),
+            ("Game/drive-0/gen-1/save", true),
+            ("gen-game/mapping.yaml", true),
+            ("file", true),
+        ] {
+            let change = CloudChange {
+                path: path.to_string(),
+                change: ScanChange::New,
+            };
+            assert_eq!(expected, change.can_conflict(), "{path}");
+        }
     }
 
     #[test]
